@@ -1,0 +1,150 @@
+name: MLOps Pipeline
+
+on:
+  push:
+    branches: [ main, '**' ]  # Listen to all branches so we can demonstrate skipping on non-main
+
+jobs:
+  # Gatekeeper: lightweight linter that must pass before expensive jobs
+  linter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install linting dependencies
+        run: pip install flake8
+
+      - name: Run linter
+        run: |
+          flake8 src/ --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 src/ --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+  # Expensive training job - only runs if ALL three conditions are met
+  train:
+    needs: linter
+    runs-on: ubuntu-latest
+    # Condition 1: linter must pass (handled by 'needs: linter')
+    # Condition 2: must be on main branch
+    # Condition 3: commit message must contain [run-train]
+    if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[run-train]')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install dvc
+
+      - name: Pull data with DVC
+        run: |
+          dvc pull || echo "No DVC data to pull (or DVC not configured)"
+
+      - name: Start MLflow server
+        run: |
+          mlflow server --backend-store-uri sqlite:///mlflow.db --default-artifact-root ./artifacts --host 127.0.0.1 --port 5000 &
+          sleep 10
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI || 'http://127.0.0.1:5000' }}
+
+      - name: Train model
+        id: train_step
+        run: |
+          if [[ "${{ github.event.head_commit.message }}" == *"low-accuracy"* ]]; then
+            python src/train.py --corrupted
+          else
+            python src/train.py
+          fi
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI || 'http://127.0.0.1:5000' }}
+
+      # Only runs if the train step fails - saves error logs for investigation
+      - name: Capture error logs on failure
+        if: failure()
+        run: |
+          echo "Training failed - capturing error logs" > error_logs.txt
+          echo "Commit: ${{ github.sha }}" >> error_logs.txt
+          echo "Branch: ${{ github.ref }}" >> error_logs.txt
+          echo "Timestamp: $(date)" >> error_logs.txt
+          echo "---" >> error_logs.txt
+          # Append any existing log output
+          cat mlflow.db 2>/dev/null >> error_logs.txt || true
+          echo "Error logs captured"
+
+      - name: Upload error logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: error-logs
+          path: error_logs.txt
+
+      - name: Upload model artifacts on success
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlflow-data
+          path: |
+            model_info.txt
+            mlflow.db
+
+      # Always runs - cleanup temporary resources
+      - name: Cleanup
+        if: always()
+        run: echo "Cleaning up temporary cloud volumes..."
+
+  deploy:
+    needs: train
+    runs-on: ubuntu-latest
+    if: needs.train.result == 'success'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mlflow-data
+          path: .
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Restore MLflow database
+        run: |
+          ls -la *.db || true
+          ls -la model_info.txt || true
+
+      - name: Start MLflow server
+        run: |
+          mlflow server --backend-store-uri sqlite:///mlflow.db --default-artifact-root ./artifacts --host 127.0.0.1 --port 5000 &
+          sleep 10
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI || 'http://127.0.0.1:5000' }}
+
+      - name: Check threshold
+        run: python src/check_threshold.py
+        env:
+          MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI || 'http://127.0.0.1:5000' }}
+
+      - name: Mock Docker build
+        run: |
+          RUN_ID=$(cat model_info.txt)
+          echo "Building Docker image for Run ID: $RUN_ID"
+
+      - name: Cleanup
+        if: always()
+        run: echo "Cleaning up temporary cloud volumes..."
