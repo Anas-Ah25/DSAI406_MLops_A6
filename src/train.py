@@ -59,4 +59,4 @@ if __name__ == "__main__":
     # Check if we want low accuracy
     use_corrupted = "--corrupted" in sys.argv
     accuracy = train_model(use_corrupted_data=use_corrupted)
-import broken_syntax
+def broken(:
